@@ -1,0 +1,10 @@
+.DS_Store
+*.app/
+build/
+dist/
+*.zip
+*.p12
+*.pem
+make-icon
+HANDOFF.md
+docs/gumroad-copy.md
