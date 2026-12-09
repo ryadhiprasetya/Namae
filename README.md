@@ -1,3 +1,5 @@
+<img src="docs/Namae-icon.png" alt="Namae icon" width="72" />
+
 # Namae
 
 **Finally, a filename field with room to breathe.**
