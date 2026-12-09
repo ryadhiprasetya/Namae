@@ -4,24 +4,41 @@
 
 **Finally, a filename field with room to breathe.**
 
-Namae adds a clean, wide bar to macOS Save dialogs so you can read and edit long filenames easily — and jump between folders without digging through menus.
+Namae adds a clean, wide bar to macOS Save dialogs so you can read and edit long filenames easily, and jump between folders without digging through menus.
 
 ![Namae with a Save dialog](docs/namae-save-dialog.png)
 
 ## Features
 
 - Gives you a wide, untruncated filename box right next to the Save dialog.
-- Shows your current folder as a clickable breadcrumbs.
+- Shows your current folder as clickable breadcrumbs.
 - Place the bar **below** or **above** the Save dialog.
 - Hide the path bar if you only want the filename box.
 - Choose from **3 text sizes** (Small, Regular, Large) and **18 themes** (System + 17 color palettes that adapt to macOS Light and Dark mode).
 - Lives quietly in your menu bar, moves smoothly with the Save dialog, and works completely offline — no accounts, no tracking, no internet access.
 
-## Download
+## Fast & feather-light
 
-Ready-to-use builds for macOS 13 and later:
+- **Barely noticeable in the background:** Uses only **~0.1–0.3% CPU** and **~13 MB of memory** while idle
+- **Ready before you type:** Appears in about **0.1 seconds** (`0.05–0.11s`) when a Save dialog opens and follows the window smoothly.
+- **100% local:** Zero background syncing, zero telemetry, zero internet connection.
 
-**[Download Namae](https://gumroad.com/l/NAMAE-LINK)** ← replace with your Gumroad product link.
+## Download & Install
+
+Because Namae is currently distributed without a paid Apple Developer account (not Apple-notarized), macOS will ask you to confirm opening it once:
+
+1. Download `Namae.dmg` from **[Releases](https://github.com/ryadhiprasetya/Namae/releases)** and drag **Namae** to **Applications**.
+2. Open **Applications** and double-click **Namae**.
+3. If macOS says *"Apple could not verify Namae…"*, click **Done**, then go to **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm **Open** (only needed once).
+4. When prompted, open **System Settings → Privacy & Security → Accessibility** and switch **Namae** on so it can attach to Save dialogs.
+
+> **Prefer building from source?** Clone the repo and double-click `Install Namae.command` (or run `bash install.sh` in Terminal).
+
+## Support Namae
+
+Namae is free and open source. If it saves you time, you can support development on Ko-fi, donations go toward getting an **Apple Developer account ($99/year)** so future releases can be Apple-notarized for effortless, warning-free installation:
+
+**[Support Namae on Ko-fi](https://ko-fi.com/ryadhi)**
 
 ## License
 
