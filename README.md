@@ -38,7 +38,9 @@ Because Namae is currently distributed without a paid Apple Developer account (n
 
 Namae is free and open source. If it saves you time, you can support development on Ko-fi, donations go toward getting an **Apple Developer account ($99/year)** so future releases can be Apple-notarized for effortless, warning-free installation:
 
-**[Support Namae on Ko-fi](https://ko-fi.com/ryadhi)**
+<a href="https://ko-fi.com/ryadhi">
+  <img width="247" height="50" alt="Support Namae on Ko-fi" src="docs/ko-fi-button.png" />
+</a>
 
 ## License
 
