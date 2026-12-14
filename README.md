@@ -11,12 +11,12 @@ Namae adds a clean, wide bar to macOS Save dialogs so you can read and edit long
 ## Features
 
 - Gives you a wide, untruncated filename box right next to the Save dialog.
-- Optional **Word Wrap** (menu bar checklist): instead of scrolling horizontally, a long name wraps onto a second line and the box grows downward — handy for seeing the whole name at once.
+- Optional **Word Wrap** (menu bar checklist): instead of scrolling sideways, long filenames wrap onto additional lines and the box grows downward — the whole name is visible at once, and it stays wrapped when you click back into the dialog or switch folders.
 - Shows your current folder as clickable breadcrumbs.
 - Place the bar **below** or **above** the Save dialog.
 - Hide the path bar if you only want the filename box.
 - Choose from **3 text sizes** (Small, Regular, Large) and **18 themes** (System + 17 color palettes that adapt to macOS Light and Dark mode).
-- Lives quietly in your menu bar, moves smoothly with the Save dialog, and works completely offline — no accounts, no tracking, no internet access.
+- Lives quietly in your menu bar, moves smoothly with the Save dialog, and works locally — no accounts, no tracking, and no background network activity (the only network use is the optional, manual **Check for Updates** when you click it).
 
 ## Fast & feather-light
 

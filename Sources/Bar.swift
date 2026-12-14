@@ -465,11 +465,16 @@ final class Bar: NSObject, NSTextFieldDelegate {
     private var renderedPath: String?
     private var iconCache: [String: NSImage] = [:]
 
-    /// The text actually on screen: while editing, the editor is authoritative over the last
-    /// externally set name — including when the user deleted everything (empty editor must
-    /// measure as one line, not as the stale external name).
+    /// The text actually on screen. While editing, the editor is authoritative — including
+    /// when the user deleted everything (empty editor must measure as one line). After the
+    /// editor resigns (clicking back into the dialog, navigating), the field's stringValue
+    /// holds the final typed text, whereas the `filenameText` mirror only ever changes in
+    /// `setFilename` — measuring from that stale mirror collapsed a wrapped name back to
+    /// one line as soon as editing ended.
     private var currentFilenameText: String {
-        filenameField.currentEditor() != nil ? filenameField.stringValue : filenameText
+        let live = filenameField.stringValue
+        if filenameField.currentEditor() != nil || !live.isEmpty { return live }
+        return filenameText
     }
 
     private func wrappedLineCount(forPanelWidth width: CGFloat) -> Int {
@@ -1000,6 +1005,9 @@ final class Bar: NSObject, NSTextFieldDelegate {
     func endFilenameEditing() {
         guard filenameField.currentEditor() != nil || panel.isKeyWindow else { return }
         resignFilenameQuietly()
+        // Re-measure now that the editor is gone: the displayed string is the field's
+        // stringValue, and the row must keep matching it (wrapped names stay wrapped).
+        updateFilenameRowHeight()
     }
 
     /// Clicking back into the dialog must not lose text still inside Namae's debounce window.
@@ -1071,6 +1079,9 @@ final class Bar: NSObject, NSTextFieldDelegate {
                                             length: min(selection.length, (cleaned as NSString).length - location)))
             applyingExternalFilename = false
         }
+        // Keep the mirror in sync while typing, so post-edit measurement never sees a
+        // stale (pre-typing) name again.
+        filenameText = filenameField.stringValue
         delegate?.barSetFilename(filenameField.stringValue, immediate: false)
         updateFilenameRowHeight()
     }
@@ -1078,6 +1089,7 @@ final class Bar: NSObject, NSTextFieldDelegate {
     func controlTextDidEndEditing(_ notification: Notification) {
         guard !applyingExternalFilename,
               let control = notification.object as? NSControl, control === filenameField else { return }
+        filenameText = filenameField.stringValue
         delegate?.barSetFilename(filenameField.stringValue, immediate: true)
         updateFilenameRowHeight()
     }
