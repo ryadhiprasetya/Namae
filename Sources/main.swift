@@ -17,6 +17,18 @@ private let logSizeLimit = 1_000_000
 private func rotateLogIfNeeded() {
     guard let size = try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? NSNumber,
           size.intValue > logSizeLimit else { return }
+    if ProcessInfo.processInfo.environment["NAMAE_LAUNCHD"] != nil {
+        // launchd holds stdout/stderr open on this file: renaming it away would leave the
+        // descriptors writing to the unlinked old inode forever. Truncate in place instead
+        // and rewind the descriptors so the next lines start at offset 0.
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            try? h.truncate(atOffset: 0)
+            try? h.close()
+        }
+        lseek(STDOUT_FILENO, 0, SEEK_SET)
+        lseek(STDERR_FILENO, 0, SEEK_SET)
+        return
+    }
     let old = logURL.deletingPathExtension().appendingPathExtension("old.log")
     try? FileManager.default.removeItem(at: old)
     try? FileManager.default.moveItem(at: logURL, to: old)
@@ -26,13 +38,15 @@ func log(_ message: String) {
     let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime, .withFractionalSeconds])
     let line = "\(stamp) \(message)\n"
     print(line, terminator: "")
-    guard isatty(STDOUT_FILENO) == 0, ProcessInfo.processInfo.environment["NAMAE_LAUNCHD"] == nil else { return }
+    guard isatty(STDOUT_FILENO) == 0 else { return }
+    // Hold the lock across rotate + append: releasing it in between let concurrent writers
+    // interleave seek/write pairs and resurrect the just-rotated file.
     logCountLock.lock()
+    defer { logCountLock.unlock() }
     logWriteCount += 1
-    let rotate = logWriteCount % 128 == 0
-    logCountLock.unlock()
-    if rotate { rotateLogIfNeeded() }
-    // Started with `open` (no launchd log redirect): append to the log file ourselves.
+    if logWriteCount % 128 == 0 { rotateLogIfNeeded() }
+    // Under launchd, stdout already is the log file; otherwise append ourselves.
+    guard ProcessInfo.processInfo.environment["NAMAE_LAUNCHD"] == nil else { return }
     if let h = try? FileHandle(forWritingTo: logURL) {
         h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
     } else {
@@ -55,12 +69,82 @@ enum FilenameEdit {
     }
 }
 
+/// Manual update checking against GitHub Releases. No automatic polling and no updater
+/// framework: the user asks, Namae compares versions, then offers the DMG download.
+enum UpdateVersion {
+    static func normalized(_ version: String) -> String {
+        var v = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.hasPrefix("v") || v.hasPrefix("V") { v.removeFirst() }
+        return v
+    }
+
+    /// Numeric dotted comparison, so 1.10 > 1.9 and 1.1 == 1.1.0.
+    static func isNewer(_ latest: String, than current: String) -> Bool {
+        func parts(_ s: String) -> [Int] {
+            normalized(s).split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let a = parts(latest), b = parts(current)
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+}
+
+struct GitHubRelease: Decodable {
+    let tagName: String?
+    let htmlURL: String?
+    let assets: [Asset]?
+
+    struct Asset: Decodable {
+        let name: String?
+        let browserDownloadURL: String?
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tagName = "tag_name"
+        case htmlURL = "html_url"
+        case assets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tagName = try c.decodeIfPresent(String.self, forKey: .tagName)
+        htmlURL = try c.decodeIfPresent(String.self, forKey: .htmlURL)
+        if let raw = try c.decodeIfPresent([GitHubAssetRaw].self, forKey: .assets) {
+            assets = raw.map { Asset(name: $0.name, browserDownloadURL: $0.browserDownloadURL) }
+        } else {
+            assets = nil
+        }
+    }
+
+    private struct GitHubAssetRaw: Decodable {
+        let name: String?
+        let browserDownloadURL: String?
+        enum CodingKeys: String, CodingKey {
+            case name
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
+    /// Prefer the DMG asset; fall back to the release page so the user can always download.
+    var downloadURLString: String? {
+        assets?.first { ($0.name?.lowercased().hasSuffix(".dmg") ?? false) }?.browserDownloadURL ?? htmlURL
+    }
+}
+
 final class Controller: NSObject, BarDelegate {
     private let bar = Bar()
     private lazy var statusMenu = StatusMenu { [weak self] in self?.menuEntries() ?? [] }
     private var panel: FilePanel?
     private var finding = false
     private var scanning = false
+    /// Bumped whenever a panel is adopted or dropped, so a scan finishing late can tell its
+    /// result belongs to a previous dialog and must not touch the current one's state.
+    private var scanGeneration = 0
+    private var lastButtonCache = Date.distantPast
     private var navigating = false
     private var checkPending = false
     private var lastScan = Date.distantPast
@@ -114,6 +198,7 @@ final class Controller: NSObject, BarDelegate {
     private var barShownLogged = false
     /// An AX notification says a dialog appeared even if the window-server list looks unchanged.
     private var forceFind = false
+    private var updateCheckInFlight = false
 
     private func frontPid() -> pid_t? {
         forcedPid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -252,11 +337,20 @@ final class Controller: NSObject, BarDelegate {
                 trusted = nowTrusted
                 log("accessibility \(trusted ? "granted" : "revoked")")
                 statusMenu.updateIcon()
-                if trusted, let pid = frontPid() { watchApp(pid) }
+                if trusted, let pid = frontPid() {
+                    watchApp(pid)
+                    lastSnapshot = nil
+                    findRetries = max(findRetries, 3)
+                }
             }
         }
         guard enabled, trusted, let pid = frontPid() else { dropPanel(); return }
-        if pid == getpid() { dropPanel(); return }
+        if pid == getpid() {
+            // Our own update-check alert (or any modal) makes Namae frontmost briefly; dropping
+            // the panel then would wipe the session of a dialog still open behind the modal.
+            if NSApp.modalWindow == nil { dropPanel() }
+            return
+        }
         if Date() < busyUntil { startBusyPolling() }
         let now = Date()
         if now >= busyUntil && findRetries == 0 && now.timeIntervalSince(lastLook) < 1 { return }   // quiet: once a second
@@ -340,6 +434,8 @@ final class Controller: NSObject, BarDelegate {
         authoredFilename = nil
         formatChangePending = false
         formatChangeAt = .distantPast
+        scanGeneration += 1     // invalidate any scan still running for the previous dialog
+        scanning = false
         hiddenUntil = .distantPast   // a new dialog must not inherit the previous close delay
 
         // The window-server snapshot already carries the frame. Placing from it keeps the main
@@ -492,7 +588,16 @@ final class Controller: NSObject, BarDelegate {
             bar.hide()
             return
         }
-        if let old = p.frame, old != f { clock.boost(0.4) }   // it moved: follow every frame for a moment
+        if let old = p.frame, old != f {
+            clock.boost(0.4)   // it moved: follow every frame for a moment
+            // Cached Save/Cancel frames are only valid at the old position: refresh them
+            // (throttled, since a drag changes the frame every tick).
+            if !p.buttonFrames.isEmpty, Date().timeIntervalSince(lastButtonCache) > 1 {
+                lastButtonCache = Date()
+                p.buttonFrames = []
+                cacheDialogButtons(p)
+            }
+        }
         p.frame = f
         bar.place(near: f)
         bar.show()
@@ -530,6 +635,7 @@ final class Controller: NSObject, BarDelegate {
             clock.boost(0.3)        // maybe starting to drag the window: follow every frame while held
             if bar.visible {
                 if frontPid() == p.pid, !bar.panel.frame.contains(m) {
+                    focusPending = false   // user chose the dialog over our pending first-focus
                     // Hand the final text over before giving the keyboard back. Resigning the
                     // editor suppresses controlTextDidEndEditing, so without this a click inside
                     // the 100 ms debounce window would throw the last edit away (and let the
@@ -597,6 +703,8 @@ final class Controller: NSObject, BarDelegate {
         pendingFilenameWrite = nil
         authoredFilename = nil
         formatChangePending = false
+        scanGeneration += 1     // a late scan finish must not clear the next dialog's scan
+        scanning = false
         navigating = false
         clickRescan?.cancel()
         clickRescan = nil
@@ -659,6 +767,9 @@ final class Controller: NSObject, BarDelegate {
                 self.filenameReadPending = false
                 guard self.panel === p, let current = p.filenameField,
                       CFEqual(current, field), let value else { return }
+                // The user already has the keyboard in Namae's field: never steal it back
+                // later for a pending first-focus that this poll can no longer deliver.
+                if self.bar.isFilenameEditing { self.focusPending = false }
                 guard value != p.filename else { return }
                 // While Namae owns the keyboard, or a write is queued/in flight, the AX value
                 // is stale or mid-normalisation. Applying it here is what corrupted typing.
@@ -679,6 +790,7 @@ final class Controller: NSObject, BarDelegate {
         guard let p = panel else { return }
         let dialog = p.element
         let previousField = p.filenameField
+        let generation = filenameWriteGeneration
         NamaeQueue.scan.async {
             let found = SaveDialogFinder.filenameField(in: dialog)
             let liveFound = found.flatMap { AX.isAlive($0.element) ? $0 : nil }
@@ -691,6 +803,10 @@ final class Controller: NSObject, BarDelegate {
             }
             DispatchQueue.main.async {
                 guard self.panel === p else { return }
+                if self.bar.isFilenameEditing { self.focusPending = false }
+                // A write started after this walk began owns the value now; applying the
+                // walk's snapshot would undo it (its completion would then fail its guard).
+                guard self.filenameWriteGeneration == generation || self.pendingFilenameWrite == nil else { return }
                 guard let found = liveFound else {
                     if let value = previousValue {
                         if let old = p.filenameField, self.restoreAuthoredFilename(value, in: p, field: old) { return }
@@ -706,7 +822,15 @@ final class Controller: NSObject, BarDelegate {
                     self.bar.setFilename(nil, editable: false, visible: true, force: true)
                     return
                 }
-                if let old = p.filenameField, CFEqual(old, found.element), p.filename == found.value { return }
+                if let old = p.filenameField, CFEqual(old, found.element), p.filename == found.value {
+                    // Same field, same text — but a previously latched read-only/editable
+                    // state may be stale (e.g. after a transient AX failure). Reapply it.
+                    if p.filenameEditable != editable {
+                        p.filenameEditable = editable
+                        self.bar.setFilename(p.filename, editable: editable, visible: true, force: true)
+                    }
+                    return
+                }
                 if self.bar.isFilenameEditing, let old = p.filenameField, CFEqual(old, found.element) { return }
                 if self.restoreAuthoredFilename(found.value, in: p, field: found.element) { return }
                 p.filenameField = found.element
@@ -754,15 +878,15 @@ final class Controller: NSObject, BarDelegate {
             _ = AX.set(field, kAXSelectedTextRangeAttribute, range)
         }
         usleep(40_000)
-        let isFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == p.pid
-        guard isFront else {
-            log("filename commit skipped: dialog app is not frontmost")
-            return false
+        // Re-check frontmost before EVERY keystroke and address the dialog's pid directly:
+        // a Cmd-Tab in the gaps must abort the commit, never deliver Space/Delete elsewhere.
+        for key in [Keys.right, Keys.space, Keys.delete] {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == p.pid else {
+                log("filename commit aborted: dialog app lost frontmost during keystrokes")
+                return false
+            }
+            Keys.post(key, to: p.pid)    // Right first: collapses any base-name selection to the end
         }
-        let to: pid_t? = nil    // real keystrokes go to the front app, like a person typing
-        Keys.post(Keys.right, to: to)    // collapse any base-name selection to the end first
-        Keys.post(Keys.space, to: to)
-        Keys.post(Keys.delete, to: to)
         usleep(60_000)
         log("filename committed through the dialog's field editor")
         return true
@@ -784,17 +908,21 @@ final class Controller: NSObject, BarDelegate {
         // Typing coalesces into one write after a short pause; Return/Esc write at once.
         let write = DispatchWorkItem { [weak self] in
             guard let self else { completion?(false); return }
-            defer {
-                if self.pendingFilenameWrite == text { self.pendingFilenameWrite = nil }
-            }
             guard self.panel === p, self.filenameWriteGeneration == generation,
                   p.filename == text, immediate || self.bar.isFilenameEditing else {
+                // Stale work item: pendingFilenameWrite is cleared here (early exit) and in
+                // the completion below — NOT at dispatch, so reads stay guarded mid-write.
+                if self.pendingFilenameWrite == text { self.pendingFilenameWrite = nil }
                 completion?(false)
                 return
             }
             NamaeQueue.filename.async {
                 let set = AX.set(field, kAXValueAttribute, text as CFString)
-                if set && commit { _ = self.commitFilenameEdit(in: p, field: field, text: text) }
+                var committed = !commit
+                if set && commit { committed = self.commitFilenameEdit(in: p, field: field, text: text) }
+                // Only ask settability when the write failed: a timeout on a busy app is
+                // transient and must not latch the field read-only for the dialog's lifetime.
+                let stillSettable = set ? true : AX.isSettable(field, kAXValueAttribute)
                 let value = AX.string(field, kAXValueAttribute)
                 DispatchQueue.main.async {
                     var ok = false
@@ -805,10 +933,18 @@ final class Controller: NSObject, BarDelegate {
                     guard self.panel === p, let current = p.filenameField, CFEqual(current, field),
                           self.filenameWriteGeneration == generation, p.filename == text else { return }
                     guard set, let value else {
-                        p.filenameEditable = false
-                        self.bar.setFilename(value ?? text, editable: false, visible: true)
-                        p.filename = value ?? text
-                        log("filename update failed through Accessibility")
+                        if stillSettable {
+                            // Transient failure (busy app timeout): keep the field editable so
+                            // the next keystroke can retry instead of latching read-only.
+                            p.filename = value ?? text
+                            self.bar.setFilename(value ?? text, editable: true, visible: true)
+                            log("filename update failed (transient); field stays editable")
+                        } else {
+                            p.filenameEditable = false
+                            self.bar.setFilename(value ?? text, editable: false, visible: true)
+                            p.filename = value ?? text
+                            log("filename update failed; field is not settable")
+                        }
                         return
                     }
                     p.filename = value
@@ -816,7 +952,10 @@ final class Controller: NSObject, BarDelegate {
                         self.bar.setFilename(value, editable: p.filenameEditable, visible: true)
                         log("filename was normalized by the Save dialog")
                     }
-                    ok = true
+                    // A skipped commit (field unfocused / app not frontmost) means the app's
+                    // own model may still hold the old name: report failure so Save is not
+                    // pressed on a name the dialog is about to revert.
+                    ok = committed
                 }
             }
         }
@@ -845,7 +984,14 @@ final class Controller: NSObject, BarDelegate {
         bar.endFilenameEditing()
         hideForClosingDialog()
         writeFilename(text, immediate: true, commit: true) { [weak self] ok in
-            guard let self, ok, self.panel === p else { return }
+            guard let self, self.panel === p else { return }
+            guard ok else {
+                // Commit to the dialog's editor failed: saving now could revert the name.
+                // The bar reappears once hiddenUntil lapses; shake it so the user retries.
+                log("save aborted: filename could not be committed to the dialog")
+                self.bar.flashError()
+                return
+            }
             self.pressButton(kAXDefaultButtonAttribute, in: p, label: "Save")
         }
     }
@@ -891,6 +1037,10 @@ final class Controller: NSObject, BarDelegate {
         scanning = true
         lastScan = Date()
         let previous = p.path
+        let generation = scanGeneration
+        // Early-stop hint: once a row matches the folder we already believe in, the walk can
+        // stop — but only after at least one pop-up was seen (see Location.walk).
+        let nameHint = p.popupValue
         // Hints for the small Save dialog, which only shows the folder's name.
         var rec = [String]()
         if let bid = NSRunningApplication(processIdentifier: p.pid)?.bundleIdentifier {
@@ -901,7 +1051,7 @@ final class Controller: NSObject, BarDelegate {
         }
         NamaeQueue.scan.async {
             let before = AX.calls
-            let s = Location.scan(p.element)
+            let s = Location.scan(p.element, name: nameHint)
             let pop = Location.folderPopup(s)
             let path = Location.resolve(name: pop?.value, urls: s.urls, document: s.document,
                                         previous: previous, recents: rec)
@@ -909,6 +1059,10 @@ final class Controller: NSObject, BarDelegate {
 
             func finish(_ resolved: String?, _ detail: String) {
                 DispatchQueue.main.async {
+                    // Stale scan (dialog closed/replaced meanwhile): its flag was already
+                    // reset by dropPanel/adopt; touching shared state here would steal the
+                    // current scan's `scanning` flag or apply a previous dialog's folder.
+                    guard self.scanGeneration == generation else { return }
                     self.scanning = false
                     self.lastScan = Date()
                     guard self.panel === p else { return }
@@ -926,6 +1080,10 @@ final class Controller: NSObject, BarDelegate {
                     if resolved != p.path {
                         log("folder: \(resolved ?? "unknown") (pop-up \"\(pop?.value ?? "-")\", \(detail), \(s.popups.count) pop-ups, \(AX.calls - before) requests)")
                     }
+                    // While a navigation is in flight its own result owns p.path; a scan that
+                    // started before it (Spotlight can lag 1.5s) must not overwrite it with
+                    // the pre-navigation folder. The post-navigation rescans correct the rest.
+                    guard !self.navigating else { return }
                     // Save dialogs can briefly expose an incomplete AX tree during UI updates.
                     // Keep the last confirmed folder as the navigation base until a newer location is resolved.
                     let displayedPath = resolved ?? previous ?? self.lastKnownPath
@@ -958,14 +1116,15 @@ final class Controller: NSObject, BarDelegate {
     private func navigate(_ target: String) {
         guard let p = panel else { return }
         guard !navigating else { return }
-        // Let the dialog's own controls receive the navigation keystrokes.
-        bar.endFilenameEditing()
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: target, isDirectory: &isDir) else {
             log("go: no such folder \(target)")
             bar.flashError()
             return
         }
+        // Flush any debounced typing first (a quiet resign would suppress the end-editing
+        // write and lose the last keystrokes), then let the dialog's controls take over.
+        bar.finishFilenameEditing()
         let folder = isDir.boolValue ? target : (target as NSString).deletingLastPathComponent
         let goal = folder
         navigating = true
@@ -1006,6 +1165,70 @@ final class Controller: NSObject, BarDelegate {
         navigate(url.path)
     }
 
+    // MARK: Check for Updates
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+    }
+
+    /// Manual only: asks GitHub for the latest release, never polls in the background.
+    private func checkForUpdates() {
+        guard !updateCheckInFlight else { return }
+        updateCheckInFlight = true
+        log("checking for updates (current version \(appVersion))")
+        guard let url = URL(string: "https://api.github.com/repos/ryadhiprasetya/Namae/releases/latest") else {
+            updateCheckInFlight = false
+            return
+        }
+        var request = URLRequest(url: url)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Namae \(appVersion)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                self?.finishUpdateCheck(data: data, response: response, error: error)
+            }
+        }.resume()
+    }
+
+    private func finishUpdateCheck(data: Data?, response: URLResponse?, error: Error?) {
+        updateCheckInFlight = false
+        func alert(_ title: String, _ text: String, buttons: [String]) -> NSAlert {
+            let a = NSAlert()
+            a.messageText = title
+            a.informativeText = text
+            for button in buttons { a.addButton(withTitle: button) }
+            a.alertStyle = .informational
+            NSApp.activate(ignoringOtherApps: true)
+            return a
+        }
+        guard error == nil, let data,
+              let release = try? JSONDecoder().decode(GitHubRelease.self, from: data),
+              let tag = release.tagName else {
+            let status = (response as? HTTPURLResponse)?.statusCode
+            log("update check failed (status \(status.map(String.init) ?? "-"), \(error?.localizedDescription ?? "bad response"))")
+            _ = alert("Couldn't check for updates",
+                      "Namae couldn't reach GitHub just now. Check your connection and try again later.",
+                      buttons: ["OK"]).runModal()
+            return
+        }
+        let latest = UpdateVersion.normalized(tag)
+        guard UpdateVersion.isNewer(latest, than: appVersion) else {
+            log("update check: already up to date (\(appVersion))")
+            _ = alert("You're up to date",
+                      "Namae \(appVersion) is the latest version.",
+                      buttons: ["OK"]).runModal()
+            return
+        }
+        log("update available: \(latest) (current \(appVersion))")
+        let a = alert("Update available",
+                      "Namae \(latest) is available — you have \(appVersion). Download it now?",
+                      buttons: ["Download Update", "Later"])
+        guard a.runModal() == .alertFirstButtonReturn,
+              let link = release.downloadURLString, let url = URL(string: link) else { return }
+        NSWorkspace.shared.open(url)
+        log("opened download page: \(link)")
+    }
+
     // MARK: Menu
 
     /// Adding a future setting (font size, background colour, …) is just another entry here.
@@ -1022,6 +1245,10 @@ final class Controller: NSObject, BarDelegate {
         items.append(.toggle("Show Path Bar", isOn: !bar.isPathBarHidden) { [weak self] in
             guard let self else { return }
             self.bar.setPathBarHidden(!self.bar.isPathBarHidden)
+        })
+        items.append(.toggle("Word Wrap", isOn: bar.isWordWrapEnabled) { [weak self] in
+            guard let self else { return }
+            self.bar.setWordWrap(!self.bar.isWordWrapEnabled)
         })
         let originalPlacement = bar.placement
         items.append(.choice("Position",
@@ -1068,6 +1295,11 @@ final class Controller: NSObject, BarDelegate {
                 self?.toggleLoginItem()
             })
         }
+        if updateCheckInFlight {
+            items.append(.action("Checking for Updates…") {})
+        } else {
+            items.append(.action("Check for Updates") { [weak self] in self?.checkForUpdates() })
+        }
         items.append(.separator)
         // Raw logs are a support/debug aid, not a user-facing feature. Show only in debug mode.
         if defaults.bool(forKey: Prefs.debug) {
@@ -1113,7 +1345,19 @@ final class Controller: NSObject, BarDelegate {
         }
     }
 
-    @objc private func toggleEnabled() { enabled.toggle(); if !enabled { dropPanel() }; statusMenu.updateIcon() }
+    @objc private func toggleEnabled() {
+        enabled.toggle()
+        if !enabled {
+            dropPanel()
+        } else {
+            // Re-arm detection: adoption zeroed findRetries and ids may be unchanged since
+            // the dialog opened, so without this the same dialog would never be re-adopted.
+            lastSnapshot = nil
+            findRetries = max(findRetries, 3)
+            scheduleCheck()
+        }
+        statusMenu.updateIcon()
+    }
     @objc private func openAccessibility() {
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)

@@ -36,6 +36,40 @@ func selfTest() -> Bool {
           "unchanged filename needs no restore")
     check(FilenameEdit.restoringName(authored: "Project", after: "Old.ai") == "Project.ai",
           "restore adds extension when authored had none")
+    check(UpdateVersion.isNewer("1.2.0", than: "1.1.1"), "update newer minor")
+    check(!UpdateVersion.isNewer("v1.1.1", than: "1.1.1"), "update same version with v prefix")
+    check(!UpdateVersion.isNewer("1.1", than: "1.1.0"), "update equal with different lengths")
+    check(UpdateVersion.isNewer("1.10.0", than: "1.9.9"), "update numeric compare not lexicographic")
+    check(!UpdateVersion.isNewer("1.1.2", than: "1.1.10"), "update older patch")
+    check(UpdateVersion.normalized(" V2.0.1 ") == "2.0.1", "update version normalization")
+    let releaseJSON = Data(#"{"tag_name":"v1.2.0","html_url":"https://example.test/releases/v1.2.0","assets":[{"name":"notes.txt","browser_download_url":"https://example.test/notes.txt"},{"name":"Namae-1.2.0.dmg","browser_download_url":"https://example.test/Namae-1.2.0.dmg"}]}"#.utf8)
+    let decodedRelease = try? JSONDecoder().decode(GitHubRelease.self, from: releaseJSON)
+    check(decodedRelease?.tagName == "v1.2.0", "release tag decodes")
+    check(decodedRelease?.downloadURLString == "https://example.test/Namae-1.2.0.dmg", "release prefers dmg asset")
+    let noAssetJSON = Data(#"{"tag_name":"v1.2.0","html_url":"https://example.test/releases","assets":[]}"#.utf8)
+    check((try? JSONDecoder().decode(GitHubRelease.self, from: noAssetJSON))?.downloadURLString == "https://example.test/releases",
+          "release falls back to page url")
+    let wrapFont = NSFont.systemFont(ofSize: 13)
+    check(FilenameLayout.lineCount(text: "", font: wrapFont, width: 300) == 1, "wrap empty is one line")
+    check(FilenameLayout.lineCount(text: "Short.pdf", font: wrapFont, width: 300) == 1, "wrap short name")
+    check(FilenameLayout.lineCount(text: "A very long filename that certainly does not fit inside a narrow save dialog field at all.pdf",
+                                   font: wrapFont, width: 300) == 2, "wrap long name at 300")
+    check(FilenameLayout.lineCount(text: "A very long filename that certainly does not fit inside a narrow save dialog field at all.pdf",
+                                   font: wrapFont, width: 180) == 4, "wrap long name at 180")
+    check(FilenameLayout.lineCount(text: "AveryLongFileNameWithoutAnySpacesWhatsoever_2026-12-09_FinalVersion.pdf",
+                                   font: wrapFont, width: 300) == 2, "wrap long single word")
+    check(FilenameLayout.lineCount(text: String(repeating: "LongFileNameWithoutSpaces", count: 8) + ".pdf",
+                                   font: wrapFont, width: 300) == 5, "wrap very long single word")
+    // Boundary: a 300pt panel leaves 270pt of real text width in the field editor.
+    check(FilenameLayout.lineCount(text: "A very long filename that certainly does not fit inside a narrow save dialog field at all.pdf",
+                                   font: wrapFont, width: 270) == 2, "wrap at real editor width 270")
+    check(FilenameLayout.lineCount(text: "Short.pdf", font: wrapFont, width: 0) == 1, "wrap zero width")
+    check(FilenameLayout.rowHeight(lines: 1, font: wrapFont, singleLine: Bar.filenameRowHeight) == Bar.filenameRowHeight,
+          "wrapped row keeps single-line height")
+    check(FilenameLayout.rowHeight(lines: 3, font: wrapFont, singleLine: Bar.filenameRowHeight)
+          > FilenameLayout.rowHeight(lines: 2, font: wrapFont, singleLine: Bar.filenameRowHeight)
+          && FilenameLayout.rowHeight(lines: 2, font: wrapFont, singleLine: Bar.filenameRowHeight) > Bar.filenameRowHeight,
+          "wrapped row grows per line")
 
     let tmp = NSTemporaryDirectory() + "Namae-test-\(getpid())"
     let fm = FileManager.default

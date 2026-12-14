@@ -119,7 +119,10 @@ final class AXWatcher {
         var obs: AXObserver?
         let callback: AXObserverCallback = { _, element, name, refcon in
             guard let refcon else { return }
-            Unmanaged<AXWatcher>.fromOpaque(refcon).takeUnretainedValue().handler?(name as String, element)
+            // Retain in a local for the call's duration: the handler may drop the panel,
+            // whose teardown releases this watcher from inside its own callback.
+            let watcher = Unmanaged<AXWatcher>.fromOpaque(refcon).takeUnretainedValue()
+            watcher.handler?(name as String, element)
         }
         guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return nil }
         observer = obs

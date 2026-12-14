@@ -358,6 +358,42 @@ final class FilenameField: NSTextField {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+/// How many visual lines a filename needs at a given width, measured with the same text layout
+/// engine the field editor uses — so the panel height always matches what is drawn, including
+/// long single words with no spaces.
+enum FilenameLayout {
+    /// Cap so a 255-byte name in a narrow dialog can never cover the whole screen.
+    static let maxLines = 10
+    /// Space taken from the field width by the bezel border and its inner text inset.
+    static let textInset: CGFloat = 12
+
+    static func lineHeight(for font: NSFont) -> CGFloat {
+        max(font.ascender - font.descender + font.leading, font.pointSize * 1.23)
+    }
+
+    static func lineCount(text: String, font: NSFont, width: CGFloat) -> Int {
+        guard !text.isEmpty, width > 0 else { return 1 }
+        let storage = NSTextStorage(string: text, attributes: [.font: font])
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(containerSize: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        // The caller already subtracts the real editor's insets; the default 5pt/side here
+        // would double-count them and overestimate the line count near boundaries.
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        var count = 0
+        layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) { _, _, _, _, _ in
+            count += 1
+        }
+        return min(max(count, 1), maxLines)
+    }
+
+    static func rowHeight(lines: Int, font: NSFont, singleLine: CGFloat) -> CGFloat {
+        singleLine + CGFloat(max(lines - 1, 0)) * lineHeight(for: font)
+    }
+}
+
 /// Background that accepts folders dropped onto the Save-dialog bar.
 final class DropView: NSVisualEffectView {
     var onDrop: ((URL) -> Void)?
@@ -383,8 +419,9 @@ final class DropView: NSVisualEffectView {
 }
 
 final class Bar: NSObject, NSTextFieldDelegate {
-    static let height: CGFloat = 38
-    static let filenameRowHeight: CGFloat = 38
+    /// Single-line row: the field's own ~30pt height plus 9pt padding above and below,
+    /// matching the 9pt left/right padding of the filename section.
+    static let filenameRowHeight: CGFloat = 48
     static let pathBarRowHeight: CGFloat = 30
 
     let panel: BarPanel
@@ -403,14 +440,22 @@ final class Bar: NSObject, NSTextFieldDelegate {
     private(set) var theme: BarTheme = UserDefaults.standard.string(forKey: Prefs.theme)
         .flatMap(BarTheme.init(rawValue:)) ?? .system
     var isPathBarHidden: Bool { pathBarHidden }
+    var isWordWrapEnabled: Bool { wordWrapEnabled }
     private(set) var visible = false
     private var lastFrame = NSRect.zero
     private var filenameRowHeightConstraint: NSLayoutConstraint!
+    private var filenameFieldHeightConstraint: NSLayoutConstraint!
     private var pathBarRowHeightConstraint: NSLayoutConstraint!
     private var filenameRowVisible = false
     private var pathBarVisible = false
     private var pathBarHidden = UserDefaults.standard.bool(forKey: Prefs.hidePathBar)
         || UserDefaults.standard.bool(forKey: Prefs.legacyHidePathBar)
+    private(set) var wordWrapEnabled = UserDefaults.standard.bool(forKey: Prefs.wordWrap)
+    /// Cached wrap measurement: text, panel width and font size it was measured for.
+    private var wrapCacheText = ""
+    private var wrapCacheWidth: CGFloat = -1
+    private var wrapCacheFontSize: CGFloat = -1
+    private var wrapCacheLines = 1
     private var filenameText = ""
     private var applyingExternalFilename = false
     private var nativeSelectionAttributes: [NSAttributedString.Key: Any]?
@@ -420,13 +465,57 @@ final class Bar: NSObject, NSTextFieldDelegate {
     private var renderedPath: String?
     private var iconCache: [String: NSImage] = [:]
 
-    private var panelHeight: CGFloat {
-        (pathBarVisible ? Bar.pathBarRowHeight : 0) + (filenameRowVisible ? Bar.filenameRowHeight : 0)
+    /// The text actually on screen: while editing, the editor is authoritative over the last
+    /// externally set name — including when the user deleted everything (empty editor must
+    /// measure as one line, not as the stale external name).
+    private var currentFilenameText: String {
+        filenameField.currentEditor() != nil ? filenameField.stringValue : filenameText
+    }
+
+    private func wrappedLineCount(forPanelWidth width: CGFloat) -> Int {
+        guard wordWrapEnabled, width > 0 else { return 1 }
+        let text = currentFilenameText
+        let font = filenameField.font ?? .systemFont(ofSize: textSize.filename)
+        if text == wrapCacheText, width == wrapCacheWidth, font.pointSize == wrapCacheFontSize {
+            return wrapCacheLines
+        }
+        let fieldWidth = max(width - filenameSection.edgeInsets.left - filenameSection.edgeInsets.right, 1)
+        let lines = FilenameLayout.lineCount(text: text, font: font,
+                                             width: max(fieldWidth - FilenameLayout.textInset, 1))
+        wrapCacheText = text
+        wrapCacheWidth = width
+        wrapCacheFontSize = font.pointSize
+        wrapCacheLines = lines
+        return lines
+    }
+
+    private func filenameRowHeight(forPanelWidth width: CGFloat) -> CGFloat {
+        guard filenameRowVisible else { return 0 }
+        guard wordWrapEnabled else { return Bar.filenameRowHeight }
+        let font = filenameField.font ?? .systemFont(ofSize: textSize.filename)
+        return FilenameLayout.rowHeight(lines: wrappedLineCount(forPanelWidth: width),
+                                        font: font, singleLine: Bar.filenameRowHeight)
+    }
+
+    /// Last dialog frame passed to `place`, so a height change can resize the panel in the
+    /// same run-loop turn instead of leaving unsatisfiable constraints until the next tick.
+    private var lastDialogFrame: CGRect?
+
+    /// Syncs the row constraint with the text currently displayed, then re-places the panel
+    /// at the new height immediately. Width 0 (before the first placement) falls back to the
+    /// single-line height; `place` corrects it right after.
+    private func updateFilenameRowHeight() {
+        filenameRowHeightConstraint.constant = filenameRowHeight(forPanelWidth: panel.frame.width)
+        filenameFieldHeightConstraint?.constant = max(filenameRowHeightConstraint.constant
+            - filenameSection.edgeInsets.top - filenameSection.edgeInsets.bottom, 0)
+        if visible, let frame = lastDialogFrame {
+            place(near: frame)
+        }
     }
     var isFilenameEditing: Bool { filenameField.currentEditor() != nil }
 
     override init() {
-        panel = BarPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: Bar.height),
+        panel = BarPanel(contentRect: NSRect(x: 0, y: 0, width: 600, height: Bar.filenameRowHeight),
                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
         panel.isFloatingPanel = true
@@ -469,7 +558,8 @@ final class Bar: NSObject, NSTextFieldDelegate {
         clip.addSubview(background)
 
         pathBarSection.orientation = .horizontal
-        pathBarSection.spacing = 3
+        // No stack spacing: the chevron holder owns the inter-folder gaps (2pt left, 4pt right).
+        pathBarSection.spacing = 0
         // 12pt lines the trail up with the text inside the filename field's bezel.
         pathBarSection.edgeInsets = NSEdgeInsets(top: 5, left: 12, bottom: 1, right: 9)
         pathBarSection.alignment = .centerY
@@ -479,7 +569,8 @@ final class Bar: NSObject, NSTextFieldDelegate {
 
         filenameSection.orientation = .horizontal
         filenameSection.spacing = 8
-        filenameSection.edgeInsets = NSEdgeInsets(top: 3, left: 9, bottom: 5, right: 9)
+        // Uniform 9pt padding on all sides: top/bottom match the (already good) left/right.
+        filenameSection.edgeInsets = NSEdgeInsets(top: 9, left: 9, bottom: 9, right: 9)
         filenameSection.alignment = .centerY
         filenameSection.distribution = .fill
         filenameSection.translatesAutoresizingMaskIntoConstraints = false
@@ -509,10 +600,6 @@ final class Bar: NSObject, NSTextFieldDelegate {
         filenameField.bezelStyle = .roundedBezel
         filenameField.focusRingType = .default
         filenameField.delegate = self
-        filenameField.usesSingleLineMode = true
-        filenameField.cell?.wraps = false
-        filenameField.cell?.isScrollable = true
-        filenameField.lineBreakMode = .byClipping
         filenameField.placeholderString = "Filename from Save dialog"
         filenameField.toolTip = "Edit the filename used by the Save dialog"
         filenameField.setAccessibilityLabel("Filename in Save dialog")
@@ -521,6 +608,10 @@ final class Bar: NSObject, NSTextFieldDelegate {
         filenameField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         filenameSection.setContentHuggingPriority(.defaultLow, for: .horizontal)
         filenameSection.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Created only now that the field is in the hierarchy, so activating it is safe.
+        filenameFieldHeightConstraint = filenameField.heightAnchor.constraint(
+            equalToConstant: Bar.filenameRowHeight - filenameSection.edgeInsets.top - filenameSection.edgeInsets.bottom)
+        applyWordWrap()
         applyTheme()
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(appearanceChanged),
@@ -556,11 +647,22 @@ final class Bar: NSObject, NSTextFieldDelegate {
         guard let primary = NSScreen.screens.first else { return }
         let top = primary.frame.maxY
         let dlg = NSRect(x: ax.minX, y: top - ax.maxY, width: ax.width, height: ax.height)
-        let h = panelHeight, gap: CGFloat = 12
+        let gap: CGFloat = 12
         let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: dlg.midX, y: dlg.maxY - 2)) } ?? NSScreen.main ?? primary
         let vis = screen.visibleFrame
         // Match the Save dialog width so the rows resize with it.
         let w = min(dlg.width, vis.width)
+        lastDialogFrame = ax
+        // The height depends on the width when wrapping: measure for this dialog size, never
+        // taller than the visible screen (the field clips the rest on very small displays) —
+        // but never shorter than path row + one filename line, nonzero field included.
+        let rowH = filenameRowHeight(forPanelWidth: w)
+        let minH = (pathBarVisible ? Bar.pathBarRowHeight : 0) + Bar.filenameRowHeight
+        var h = rowH + (pathBarVisible ? Bar.pathBarRowHeight : 0)
+        h = min(h, max(vis.height - gap * 2, minH))
+        filenameRowHeightConstraint.constant = min(rowH, max(h - (pathBarVisible ? Bar.pathBarRowHeight : 0), 0))
+        filenameFieldHeightConstraint?.constant = max(filenameRowHeightConstraint.constant
+            - filenameSection.edgeInsets.top - filenameSection.edgeInsets.bottom, 0)
         var y: CGFloat
         if placement == .above {
             y = dlg.maxY + gap
@@ -600,7 +702,42 @@ final class Bar: NSObject, NSTextFieldDelegate {
         filenameField.font = .systemFont(ofSize: new.filename)
         renderedPath = nil        // force the path row to rebuild with the new font
         renderPathRow()
+        updateFilenameRowHeight() // wrapped text reflows at the new size
         lastFrame = .zero
+    }
+
+    /// Word wrap turns the single-line scrolling field into a multi-line one: long names
+    /// continue on the next line and the row (and panel) grow downward instead of scrolling.
+    private func applyWordWrap() {
+        if wordWrapEnabled {
+            filenameField.usesSingleLineMode = false
+            filenameField.maximumNumberOfLines = 0
+            filenameField.cell?.wraps = true
+            filenameField.cell?.isScrollable = false
+            filenameField.lineBreakMode = .byWordWrapping
+            // The field must fill the taller row, not float centered at its old height.
+            // AppKit has no .fill alignment, so an explicit height constraint does the job.
+            filenameSection.alignment = .top
+            filenameFieldHeightConstraint?.isActive = true
+        } else {
+            filenameField.usesSingleLineMode = true
+            filenameField.maximumNumberOfLines = 1
+            filenameField.cell?.wraps = false
+            filenameField.cell?.isScrollable = true
+            filenameField.lineBreakMode = .byClipping
+            filenameSection.alignment = .centerY
+            filenameFieldHeightConstraint?.isActive = false
+        }
+    }
+
+    func setWordWrap(_ enabled: Bool, persist: Bool = true) {
+        guard wordWrapEnabled != enabled else { return }
+        wordWrapEnabled = enabled
+        if persist { UserDefaults.standard.set(enabled, forKey: Prefs.wordWrap) }
+        applyWordWrap()
+        wrapCacheWidth = -1     // force re-measurement at the panel's current width
+        updateFilenameRowHeight()
+        lastFrame = .zero       // re-place at the new height on the next tick
     }
 
     func setTheme(_ new: BarTheme, persist: Bool = true) {
@@ -745,11 +882,31 @@ final class Bar: NSObject, NSTextFieldDelegate {
         } else {
             for (index, item) in items.enumerated() {
                 if index > 0 {
+                    // A fixed-width holder centers the glyph vertically with the buttons and
+                    // owns the horizontal gaps (2pt left, 4pt right — see below).
+                    let holder = NSView()
+                    holder.translatesAutoresizingMaskIntoConstraints = false
+                    holder.setContentHuggingPriority(.required, for: .horizontal)
+                    // Same glyph size as before, but semibold and brighter so it does not fade.
+                    // Holder width = glyph + 6pt of padding, glyph shifted 1pt left inside it:
+                    // 2pt gap on the left, 4pt on the right (stack spacing is 0, see init).
+                    let chevronColor = (currentPalette?.pathSubtle ?? .secondaryLabelColor)
+                        .withAlphaComponent(0.9)
+                    let chevronFont = NSFont.systemFont(ofSize: textSize.path, weight: .semibold)
+                    let glyphWidth = ("›" as NSString).size(withAttributes: [.font: chevronFont]).width
                     let chevron = NSTextField(labelWithString: "›")
-                    chevron.font = .systemFont(ofSize: textSize.path, weight: .light)
-                    chevron.textColor = currentPalette?.pathSubtle ?? .tertiaryLabelColor
-                    chevron.setContentHuggingPriority(.required, for: .horizontal)
-                    pathBarSection.addArrangedSubview(chevron)
+                    chevron.font = chevronFont
+                    chevron.textColor = chevronColor
+                    chevron.alignment = .center
+                    chevron.translatesAutoresizingMaskIntoConstraints = false
+                    holder.addSubview(chevron)
+                    NSLayoutConstraint.activate([
+                        holder.widthAnchor.constraint(equalToConstant: ceil(glyphWidth) + 6),
+                        holder.heightAnchor.constraint(equalToConstant: 20),
+                        chevron.centerXAnchor.constraint(equalTo: holder.centerXAnchor, constant: -1),
+                        chevron.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+                    ])
+                    pathBarSection.addArrangedSubview(holder)
                 }
                 let isLast = index == items.count - 1
                 let button = FirstClickButton(title: item.title, target: self,
@@ -815,6 +972,7 @@ final class Bar: NSObject, NSTextFieldDelegate {
         } else if filenameField.currentEditor() == nil || filenameField.stringValue == filenameText {
             filenameField.stringValue = filenameText
         }
+        updateFilenameRowHeight()
         filenameField.toolTip = editable ? "Edit the filename used by the Save dialog" : "Filename is read-only in this Save dialog"
     }
 
@@ -897,12 +1055,30 @@ final class Bar: NSObject, NSTextFieldDelegate {
     func controlTextDidChange(_ notification: Notification) {
         guard !applyingExternalFilename,
               let control = notification.object as? NSControl, control === filenameField else { return }
+        // Multi-line mode must never let a real line break into the name (Return still means
+        // Save via doCommandBy). Pasted line breaks become spaces, caret position preserved.
+        if let editor = filenameField.currentEditor() as? NSTextView,
+           editor.string.contains("\n") || editor.string.contains("\r") {
+            let selection = editor.selectedRange()
+            let cleaned = editor.string
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+            applyingExternalFilename = true
+            editor.string = cleaned
+            let location = min(selection.location, (cleaned as NSString).length)
+            editor.setSelectedRange(NSRange(location: location,
+                                            length: min(selection.length, (cleaned as NSString).length - location)))
+            applyingExternalFilename = false
+        }
         delegate?.barSetFilename(filenameField.stringValue, immediate: false)
+        updateFilenameRowHeight()
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
         guard !applyingExternalFilename,
               let control = notification.object as? NSControl, control === filenameField else { return }
         delegate?.barSetFilename(filenameField.stringValue, immediate: true)
+        updateFilenameRowHeight()
     }
 }

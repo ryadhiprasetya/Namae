@@ -116,8 +116,9 @@ enum Location {
         if !ignoreRowURLs, let u = AX.url(d["AXURL"]), u.isFileURL {
             s.urls.append(u)
             // With no expected name, a row can belong to any popup we happened to see first;
-            // stopping there can hide the popup folderPopup() actually picks.
-            if let name, belongs(u, to: name) { done = true; return subrole }
+            // stopping there can hide the popup folderPopup() actually picks. With a name,
+            // stop only once a pop-up was collected too, so folderPopup() has its say.
+            if let name, !s.popups.isEmpty, belongs(u, to: name) { done = true; return subrole }
         }
         if let u = AX.url(d["AXDocument"]), u.isFileURL, s.document == nil { s.document = u }
         if role == "AXPopUpButton" {
@@ -175,14 +176,12 @@ enum Location {
             if !parent.isEmpty { parents.append(parent) }
             if isDir(p) { listedFolders.append(p) }
         }
-        let candidates = parents + listedFolders
         for group in [parents, listedFolders] {
             let good = group.filter { isDir($0) && matches($0) }
             if let best = good.max(by: { $0.count < $1.count }) { return best }
         }
-        if name == nil, !candidates.isEmpty {
+        if name == nil, !parents.isEmpty {
             // No name to check against: the folder most rows live in.
-            let parents = urls.map { ($0.standardizedFileURL.path as NSString).deletingLastPathComponent }
             let counts = Dictionary(parents.map { ($0, 1) }, uniquingKeysWith: +)
             return counts.max { $0.value < $1.value }?.key
         }

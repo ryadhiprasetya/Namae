@@ -6,12 +6,16 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DEV_BIN="/tmp/namae-dev"
+DEV_DIR="$(mktemp -d)"
+DEV_BIN="$DEV_DIR/namae-dev"
+trap 'rm -rf "$DEV_DIR"' EXIT
 LOG="$HOME/Library/Logs/Namae.log"
 
 build() {
-  xcrun swiftc -Onone -swift-version 5 "$HERE"/Sources/*.swift -o "$DEV_BIN"
-  "$DEV_BIN" --selftest >/dev/null
+  # Explicit checks: in watch mode this runs inside an `if` condition, where `set -e` is
+  # disabled for the whole function body and a failed compile used to test a stale binary.
+  xcrun swiftc -Onone -swift-version 5 "$HERE"/Sources/*.swift -o "$DEV_BIN" || return 1
+  "$DEV_BIN" --selftest >/dev/null || return 1
   echo "compile + selftest ok"
 }
 
@@ -29,8 +33,8 @@ case "${1:-run}" in
       echo "Watch mode needs fswatch: brew install fswatch"
       exit 1
     }
-    echo "Watching $HERE/Sources ... (Ctrl-C to stop)"
-    fswatch -o "$HERE/Sources" | while read -r _; do
+    echo "Watching $HERE/Sources, install.sh, Resources ... (Ctrl-C to stop)"
+    fswatch -o "$HERE/Sources" "$HERE/install.sh" "$HERE/Resources" | while read -r _; do
       if build && relaunch; then
         echo "reloaded $(date '+%H:%M:%S')"
       else
@@ -42,7 +46,7 @@ case "${1:-run}" in
     build
     relaunch
     echo "Tailing $LOG (Ctrl-C to stop)"
-    tail -f "$LOG"
+    tail -F "$LOG"
     ;;
   *)
     echo "Usage: bash dev.sh [run|check|watch]" >&2

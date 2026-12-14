@@ -3,22 +3,36 @@
 # from source: one app for Apple Silicon and Intel Macs, macOS 13+. They drag it to Applications
 # and open it; it adds itself to the login items and asks for Accessibility.
 #
-# Signed with your "namae Local Signing" certificate (setup-signing.sh) when you have it, so
-# people keep their Accessibility permission when they install a later DMG made the same way.
+# Signed with your "namae Local Signing" certificate (setup-signing.sh), so people keep their
+# Accessibility permission when they install a later DMG made the same way. If the certificate
+# cannot be used the build fails instead of silently shipping an ad-hoc signature — pass
+# --ad-hoc only if you really mean it (recipients then lose the permission on every update).
 # It is not notarized by Apple (that needs a paid developer account), so macOS asks people to
 # confirm the first open; "Read Me First" in the DMG explains how.
 set -euo pipefail
 
+case "${1:-}" in
+  ""|--ad-hoc) ;;
+  *) echo "Usage: bash make-dmg.sh [--ad-hoc]" >&2; exit 2 ;;
+esac
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VERSION="$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' "$HERE/install.sh" | head -1)"
-if [ -z "$VERSION" ]; then echo "Could not read VERSION from install.sh" >&2; exit 1; fi
-BUNDLE_ID="local.namae.helper"
-SIGN_ID="namae Local Signing"
+# Single source of truth: version, bundle id and signing identity are parsed from install.sh
+# so a source install and a DMG install can never drift into different identities.
+# awk -F'"' (field 2 is the quoted value): BSD sed's BRE bracket handling here would
+# greedily swallow the trailing comment after the closing quote on those lines.
+VERSION="$(awk -F'"' '/^VERSION=/{print $2; exit}' "$HERE/install.sh")"
+BUNDLE_ID="$(awk -F'"' '/^BUNDLE_ID=/{print $2; exit}' "$HERE/install.sh")"
+SIGN_ID="$(awk -F'"' '/^SIGN_ID=/{print $2; exit}' "$HERE/install.sh")"
+case "$VERSION" in
+  ""|*[!0-9A-Za-z.+-]*) echo "Could not read a sane VERSION from install.sh (got: $VERSION)" >&2; exit 1 ;;
+esac
+if [ -z "$BUNDLE_ID" ] || [ -z "$SIGN_ID" ]; then echo "Could not read BUNDLE_ID/SIGN_ID from install.sh" >&2; exit 1; fi
 OUT="$HERE/dist"
 STAGE="$OUT/stage"
 APP="$STAGE/Namae.app"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP" "$STAGE"' EXIT
+trap 'rm -rf "$TMP" "$STAGE"; rm -f "$OUT"/.Namae-*.tmp.dmg' EXIT
 
 rm -rf "$STAGE"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -35,22 +49,37 @@ if ! SELFTEST_OUT="$("$APP/Contents/MacOS/Namae" --selftest 2>&1)"; then
   exit 1
 fi
 
-"$HERE/Resources/build-app-icon.sh" "$HERE/Resources/Namae-icon.png" "$APP/Contents/Resources/Namae.icns"
+bash "$HERE/Resources/build-app-icon.sh" "$HERE/Resources/Namae-icon.png" "$APP/Contents/Resources/Namae.icns"
 cp "$HERE/Resources/Namae-menubar-icon.png" "$APP/Contents/Resources/Namae-menubar-icon.png"
 cp "$HERE/LICENSE" "$APP/Contents/Resources/LICENSE"
 
 bash "$HERE/Resources/make-info-plist.sh" "$VERSION" "$BUNDLE_ID" > "$APP/Contents/Info.plist"
 
 # `security find-identity -p codesigning` never lists our self-signed certificate: test it by
-# actually signing a throwaway binary, the same way setup-signing.sh does.
+# actually signing a throwaway binary, the same way setup-signing.sh does, and confirm the
+# requirement really pins a certificate leaf before trusting it.
+SIGNING_OK=0
 if printf 'int main(void){return 0;}\n' > "$TMP/sign-test.c" \
-   && xcrun clang "$TMP/sign-test.c" -o "$TMP/sign-test" 2>/dev/null \
-   && codesign --force --sign "$SIGN_ID" "$TMP/sign-test" 2>/dev/null; then
+   && xcrun clang "$TMP/sign-test.c" -o "$TMP/sign-test" 2>"$TMP/clang.err" \
+   && codesign --force --sign "$SIGN_ID" "$TMP/sign-test" 2>"$TMP/sign.err" \
+   && codesign -dr - "$TMP/sign-test" 2>/dev/null | grep -q 'certificate leaf'; then
+  SIGNING_OK=1
+fi
+DMG_SUFFIX=""
+if [ "$SIGNING_OK" = 1 ]; then
   echo "Signing with \"$SIGN_ID\"…"
   codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$APP"
-else
-  echo "No usable \"$SIGN_ID\" certificate (run setup-signing.sh); signing without one."
+elif [ "${1:-}" = "--ad-hoc" ]; then
+  echo "WARNING: signing ad-hoc (--ad-hoc). Recipients will lose their Accessibility" >&2
+  echo "permission on every update and see Gatekeeper warnings." >&2
+  DMG_SUFFIX="-adhoc"
   codesign --force --sign - --identifier "$BUNDLE_ID" "$APP"
+else
+  echo "The \"$SIGN_ID\" certificate could not be used; refusing to ship an ad-hoc DMG." >&2
+  [ -s "$TMP/clang.err" ] && cat "$TMP/clang.err" >&2
+  [ -s "$TMP/sign.err" ] && cat "$TMP/sign.err" >&2
+  echo "Run 'bash setup-signing.sh' first, or pass --ad-hoc if you really mean it." >&2
+  exit 1
 fi
 codesign --verify --deep --strict "$APP"
 
@@ -94,8 +123,13 @@ Namae is an MIT-licensed fork of PathBar by Roshan (editorroshan).
 See Namae.app/Contents/Resources/LICENSE for full copyright and license details.
 EOF
 
-DMG="$OUT/Namae-$VERSION.dmg"
-rm -f "$DMG"
-hdiutil create -quiet -volname "Namae $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+cp "$HERE/LICENSE" "$STAGE/LICENSE"
+
+DMG="$OUT/Namae-$VERSION$DMG_SUFFIX.dmg"
+DMG_TMP="$OUT/.Namae-$VERSION$DMG_SUFFIX.tmp.dmg"
+rm -f "$DMG" "$DMG_TMP"
+hdiutil create -volname "Namae $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG_TMP"
+hdiutil verify "$DMG_TMP" >/dev/null
+mv "$DMG_TMP" "$DMG"
 rm -rf "$STAGE"
 echo "Done: $DMG"

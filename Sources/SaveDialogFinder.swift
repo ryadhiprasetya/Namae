@@ -99,9 +99,13 @@ enum SaveDialogFinder {
             }
             let words = metadata + " " + siblingLabels + " " + context
             if role == "AXTextField", let value = d[kAXValueAttribute] as? String {
+                let identifier = (d["AXIdentifier"] as? String ?? "").lowercased()
+                // A strong identifier (declared by the dialog itself) outranks exclusion words
+                // that merely appear in accumulated ancestor context ("location", "search", …).
+                let strong = identifier.contains("filename") || identifier.contains("file-name")
+                    || identifier.contains("save-panel-name") || identifier == "name" || identifier.hasSuffix(".name")
                 let excluded = ["search", "spotlight", "go to", "location", "folder path", "path field"]
-                if !excluded.contains(where: { words.contains($0) }) {
-                    let identifier = (d["AXIdentifier"] as? String ?? "").lowercased()
+                if strong || !excluded.contains(where: { words.contains($0) }) {
                     var score = 0
                     if identifier.contains("filename") || identifier.contains("file-name") || identifier.contains("save-panel-name") { score += 100 }
                     if identifier == "name" || identifier.hasSuffix(".name") { score += 65 }

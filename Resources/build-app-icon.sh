@@ -2,8 +2,9 @@
 # Pack the supplied 1024px PNG artwork into the ICNS format macOS expects.
 set -euo pipefail
 
-SOURCE="$1"
-OUTPUT="$2"
+SOURCE="${1:?usage: build-app-icon.sh SOURCE.png OUTPUT.icns}"
+OUTPUT="${2:?usage: build-app-icon.sh SOURCE.png OUTPUT.icns}"
+if [ ! -f "$SOURCE" ]; then echo "icon source not found: $SOURCE" >&2; exit 1; fi
 TMP="$(mktemp -d)"
 ICONSET="$TMP/Namae.iconset"
 RAW="$TMP/raw"

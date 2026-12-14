@@ -10,6 +10,7 @@ enum Prefs {
     static let placement = "namae.placement"
     static let textSize = "namae.textSize"
     static let theme = "namae.theme"
+    static let wordWrap = "namae.wordWrap"
     static let hidePathBar = "namae.hidePathBar"
     static let legacyHidePathBar = "namae.hideBreadcrumb"
 }

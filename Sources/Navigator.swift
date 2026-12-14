@@ -169,6 +169,9 @@ enum Navigator {
     static func go(to path: String, panel: FilePanel,
                    done: @escaping (Bool, String) -> Void) {
         let app = panel.app, pid = panel.pid
+        // Snapshot mutable panel state on the caller's thread (main); never read it off-queue.
+        let previousPath = panel.path
+        let popupElement = panel.popup
         queue.async {
             var notes = [String]()
             func finish(_ ok: Bool) {
@@ -179,8 +182,8 @@ enum Navigator {
             func key(_ k: CGKeyCode, _ flags: CGEventFlags = []) { Keys.post(k, flags: flags, to: front() ? nil : pid) }
 
             let target = (path as NSString).standardizingPath
-            let previousPath = panel.path
             let targetName = target == "/" ? FileManager.default.displayName(atPath: "/") : (target as NSString).lastPathComponent
+            let previousName = previousPath.map { (($0 as NSString).standardizingPath as NSString).lastPathComponent }
 
             /// Confirms the destination from the dialog's own pop-up and file list.
             func reachedDestination(seconds: Double) -> Bool {
@@ -191,13 +194,17 @@ enum Navigator {
                         notes.append("Save dialog closed while navigating")
                         return false
                     }
-                    if let value = panel.popup.flatMap({ AX.string($0, kAXValueAttribute) }), value == targetName {
+                    // The pop-up showing the target's name only proves arrival when we did not
+                    // already start in a same-named folder — otherwise it may simply still be
+                    // showing the folder we never left, and only the resolved path can tell.
+                    if let value = popupElement.flatMap({ AX.string($0, kAXValueAttribute) }), value == targetName,
+                       previousName != targetName {
                         notes.append("destination folder shown by dialog")
                         return true
                     }
                     if Date().timeIntervalSince(lastLocationScan) >= 0.7 {
                         lastLocationScan = Date()
-                        let scan = Location.scan(panel.element)
+                        let scan = Location.scan(panel.element, name: targetName)
                         let popup = Location.folderPopup(scan)
                         if popup?.value == targetName {
                             let resolved = Location.resolve(name: popup?.value, urls: scan.urls,

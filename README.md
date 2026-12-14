@@ -11,6 +11,7 @@ Namae adds a clean, wide bar to macOS Save dialogs so you can read and edit long
 ## Features
 
 - Gives you a wide, untruncated filename box right next to the Save dialog.
+- Optional **Word Wrap** (menu bar checklist): instead of scrolling horizontally, a long name wraps onto a second line and the box grows downward — handy for seeing the whole name at once.
 - Shows your current folder as clickable breadcrumbs.
 - Place the bar **below** or **above** the Save dialog.
 - Hide the path bar if you only want the filename box.
@@ -25,9 +26,11 @@ Namae adds a clean, wide bar to macOS Save dialogs so you can read and edit long
 
 ## Download & Install
 
+Requires **macOS 13 Ventura or newer** (Apple Silicon or Intel).
+
 Because Namae is currently distributed without a paid Apple Developer account (not Apple-notarized), macOS will ask you to confirm opening it once:
 
-1. Download `Namae.dmg` from **[Releases](https://github.com/ryadhiprasetya/Namae/releases)** and drag **Namae** to **Applications**.
+1. Download the latest `Namae-<version>.dmg` from **[Releases](https://github.com/ryadhiprasetya/Namae/releases)** and drag **Namae** to **Applications**.
 2. Open **Applications** and double-click **Namae**.
 3. If macOS says *"Apple could not verify Namae…"*, click **Done**, then go to **System Settings → Privacy & Security**, scroll down, click **Open Anyway**, and confirm **Open** (only needed once).
 4. When prompted, open **System Settings → Privacy & Security → Accessibility** and switch **Namae** on so it can attach to Save dialogs.
