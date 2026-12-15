@@ -199,6 +199,11 @@ final class Controller: NSObject, BarDelegate {
     /// An AX notification says a dialog appeared even if the window-server list looks unchanged.
     private var forceFind = false
     private var updateCheckInFlight = false
+    /// Text typed in Namae whose flush to the dialog is deferred until a click into the
+    /// dialog settles: if the click selected a file, the flush is skipped so the old
+    /// Namae text cannot overwrite the file the user just picked.
+    private var clickFlushText: String?
+    private var clickFlushNativeValue: String?
 
     private func frontPid() -> pid_t? {
         forcedPid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -482,6 +487,14 @@ final class Controller: NSObject, BarDelegate {
                       let f = AX.frame(v as! AXUIElement) else { continue }
                 frames.append(f)
             }
+            if frames.isEmpty {
+                // Sheets that don't expose the button attributes: find them by title instead.
+                for titles in [SaveDialogFinder.saveButtons, ["Cancel"]] {
+                    guard let self, let b = self.findButton(in: p.element, titles: titles),
+                          let f = AX.frame(b) else { continue }
+                    frames.append(f)
+                }
+            }
             DispatchQueue.main.async {
                 guard self?.panel === p else { return }
                 p.buttonFrames = frames
@@ -636,11 +649,28 @@ final class Controller: NSObject, BarDelegate {
             if bar.visible {
                 if frontPid() == p.pid, !bar.panel.frame.contains(m) {
                     focusPending = false   // user chose the dialog over our pending first-focus
-                    // Hand the final text over before giving the keyboard back. Resigning the
-                    // editor suppresses controlTextDidEndEditing, so without this a click inside
-                    // the 100 ms debounce window would throw the last edit away (and let the
-                    // dialog restore the old name).
-                    bar.finishFilenameEditing()
+                    if p.buttonFrames.contains(where: { $0.contains(point) }) {
+                        // Save/Cancel: the panel reads the field on mouse-up, so flush NOW.
+                        if let pending = clickFlushText {
+                            clickFlushText = nil
+                            clickFlushNativeValue = nil
+                            writeFilename(pending, immediate: true)
+                        } else {
+                            bar.finishFilenameEditing()
+                        }
+                    } else if let typed = bar.captureFilenameEditingText() {
+                        // Clicking a file/sidebar/native field will likely change the name
+                        // on mouse-up. Resign without writing, and decide after it settles:
+                        // flushing unconditionally raced the selection and overwrote the
+                        // clicked file's name with our stale text (first click "did nothing").
+                        clickFlushText = typed
+                        clickFlushNativeValue = p.filename
+                        p.filename = typed
+                        authoredFilename = typed
+                        bar.endFilenameEditing()
+                    } else if clickFlushText == nil {
+                        bar.endFilenameEditing()
+                    }
                 }
                 // Cached button frames make a Save/Cancel click hide the bar on mouse-down,
                 // in the same run loop as the click. The hit test below is only a fallback for
@@ -658,11 +688,37 @@ final class Controller: NSObject, BarDelegate {
         if e.type == .leftMouseUp, frontPid() == p.pid {
             clickRescan?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.panel === p, !self.navigating else { return }
+                guard let self, self.panel === p else { return }
+                self.decideClickFlush(p)
+                guard !self.navigating else { return }
                 self.scanLocation()
             }
             clickRescan = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        }
+    }
+
+    /// After a click into the dialog settles: flush the deferred Namae text only if the
+    /// native field still holds its pre-click value. If the click selected a file (or
+    /// folder), the native value changed — adopt it instead of overwriting it.
+    private func decideClickFlush(_ p: FilePanel) {
+        guard let text = clickFlushText else { return }
+        let expectedNative = clickFlushNativeValue
+        clickFlushText = nil
+        clickFlushNativeValue = nil
+        guard let field = p.filenameField else { return }
+        NamaeQueue.filename.async { [weak self] in
+            let value = AX.string(field, kAXValueAttribute)
+            DispatchQueue.main.async {
+                guard let self, self.panel === p else { return }
+                if value == expectedNative {
+                    self.writeFilename(text, immediate: true)
+                } else if let value, value != text {
+                    p.filename = value
+                    self.bar.setFilename(value, editable: p.filenameEditable, visible: true, force: true)
+                    self.takeFocusIfPending()
+                }
+            }
         }
     }
 
@@ -773,7 +829,8 @@ final class Controller: NSObject, BarDelegate {
                 guard value != p.filename else { return }
                 // While Namae owns the keyboard, or a write is queued/in flight, the AX value
                 // is stale or mid-normalisation. Applying it here is what corrupted typing.
-                guard !self.bar.isFilenameEditing, self.pendingFilenameWrite == nil else { return }
+                guard !self.bar.isFilenameEditing, self.pendingFilenameWrite == nil,
+                      self.clickFlushText == nil else { return }
                 if self.restoreAuthoredFilename(value, in: p, field: field) { return }
                 if self.formatChangePending, Date().timeIntervalSince(self.formatChangeAt) > 3 {
                     self.formatChangePending = false
@@ -857,18 +914,30 @@ final class Controller: NSObject, BarDelegate {
                 usleep(20_000)
             }
         }
+        // The focused element may be the field's editor sub-element rather than the field
+        // itself (Illustrator sheets report it that way), so accept the field or anything
+        // inside it — walking the focused element's ancestors covers both shapes.
+        func isInField(_ element: AXUIElement?) -> Bool {
+            var node = element
+            for _ in 0..<10 {
+                guard let current = node else { return false }
+                if CFEqual(current, field) { return true }
+                node = AX.element(current, kAXParentAttribute)
+            }
+            return false
+        }
         var focused = AX.element(p.app, kAXFocusedUIElementAttribute)
-        if focused.map({ !CFEqual($0, field) }) ?? true {
+        if !isInField(focused) {
             _ = AX.set(field, kAXFocusedAttribute, kCFBooleanTrue as CFTypeRef)
             focused = AX.element(p.app, kAXFocusedUIElementAttribute)
         }
-        if (focused.map { !CFEqual($0, field) } ?? true), let f = AX.frame(field) {
+        if !isInField(focused), let f = AX.frame(field) {
             Keys.click(at: CGPoint(x: f.midX, y: f.midY))   // some dialogs only focus on a click
             focused = AX.element(p.app, kAXFocusedUIElementAttribute)
         }
         // Never send keys when we cannot prove the name field owns them: space would otherwise
         // activate a focused Save/Cancel button.
-        guard let focused, CFEqual(focused, field) else {
+        guard isInField(focused) else {
             log("filename commit skipped: dialog name field is not focused")
             return false
         }
@@ -952,10 +1021,14 @@ final class Controller: NSObject, BarDelegate {
                         self.bar.setFilename(value, editable: p.filenameEditable, visible: true)
                         log("filename was normalized by the Save dialog")
                     }
-                    // A skipped commit (field unfocused / app not frontmost) means the app's
-                    // own model may still hold the old name: report failure so Save is not
-                    // pressed on a name the dialog is about to revert.
-                    ok = committed
+                    // The AX write landed, so the field shows the right name. If the editor
+                    // commit keystrokes were skipped we still attempt the save: pressing the
+                    // dialog's button makes the panel read the field as displayed. Aborting
+                    // here only produced the "Enter blinks and does nothing" failure.
+                    if !committed {
+                        log("filename commit skipped; attempting Save with the written name")
+                    }
+                    ok = true
                 }
             }
         }
@@ -1008,9 +1081,36 @@ final class Controller: NSObject, BarDelegate {
         pressButton(kAXCancelButtonAttribute, in: p, label: "Cancel")
     }
 
+    /// Bounded search for an enabled button by title. Sheets often do not expose
+    /// kAXDefaultButtonAttribute/kAXCancelButtonAttribute on the panel element itself
+    /// (TextEdit sheets don't), while the button is right there in the subtree.
+    private func findButton(in element: AXUIElement, titles: Set<String>) -> AXUIElement? {
+        var budget = 300
+        var found: AXUIElement?
+        func walk(_ e: AXUIElement, depth: Int) {
+            guard found == nil, budget > 0, depth < 12 else { return }
+            budget -= 1
+            let d = AX.multi(e, [kAXRoleAttribute, kAXTitleAttribute, kAXEnabledAttribute])
+            if (d[kAXRoleAttribute] as? String) == "AXButton",
+               let title = d[kAXTitleAttribute] as? String, titles.contains(title) {
+                let enabled = (d[kAXEnabledAttribute] as? Bool) ?? true
+                if enabled { found = e; return }
+            }
+            for child in AX.children(e, limit: 40) {
+                walk(child, depth: depth + 1)
+                if found != nil { return }
+            }
+        }
+        walk(element, depth: 0)
+        return found
+    }
+
     private func pressButton(_ attribute: String, in p: FilePanel, label: String) {
         var pressed = false
-        if let button = AX.element(p.element, attribute) {
+        let button = AX.element(p.element, attribute)
+            ?? findButton(in: p.element,
+                          titles: label == "Save" ? SaveDialogFinder.saveButtons : ["Cancel"])
+        if let button {
             let result = AXUIElementPerformAction(button, kAXPressAction as CFString)
             pressed = result == .success
             log("pressed \(label) button (\(result.rawValue))")
@@ -1168,7 +1268,7 @@ final class Controller: NSObject, BarDelegate {
     // MARK: Check for Updates
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
     }
 
     /// Manual only: asks GitHub for the latest release, never polls in the background.

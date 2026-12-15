@@ -1010,6 +1010,12 @@ final class Bar: NSObject, NSTextFieldDelegate {
         updateFilenameRowHeight()
     }
 
+    /// The editor's current text without resigning, so the controller can decide later
+    /// whether a click into the dialog should flush it (see Controller.globalMouse).
+    func captureFilenameEditingText() -> String? {
+        (filenameField.currentEditor() as? NSTextView)?.string
+    }
+
     /// Clicking back into the dialog must not lose text still inside Namae's debounce window.
     /// Resigning the editor suppresses `controlTextDidEndEditing`, so commit the final text first.
     func finishFilenameEditing() {
