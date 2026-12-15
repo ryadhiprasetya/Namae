@@ -119,6 +119,10 @@ enum SaveDialogFinder {
                     candidates.append(Candidate(element: e, value: value, score: score))
                 }
             }
+            // File lists and the sidebar never hold the name field. On newer macOS every row's
+            // name is an editable AXTextField: walking in would drown the real field among
+            // look-alike candidates and use up the budget before reaching it.
+            if ["AXOutline", "AXTable", "AXBrowser", "AXList", "AXGrid"].contains(role) { return }
             let nextContext = context + " " + metadata
             for child in AX.children(e, limit: 40) { walk(child, depth: depth + 1, context: nextContext) }
         }
