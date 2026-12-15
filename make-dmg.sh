@@ -115,6 +115,15 @@ USE
 - Menu bar folder icon: toggle Show Namae / Show Path Bar, choose Position, Text Size,
   or Theme, enable Open at Login, or Quit.
 
+NOTES
+- If Little Snitch warns that Namae is a "suspicious process" because of its code
+  signature: that is expected. Namae is signed with a personal self-signed certificate
+  (no paid Apple Developer account), and this is the only network connection Namae ever
+  makes — the manual Check for Updates asking api.github.com whether a newer release
+  exists. If you got this DMG from the official GitHub Releases page, click Allow with
+  "Only domain github.com" selected. Deny is also safe: Namae then simply cannot check
+  for updates, everything else works offline as usual.
+
 REMOVE
 Quit Namae from its menu, drag it from Applications to the Bin, and remove it from
 System Settings → Privacy & Security → Accessibility and → General → Login Items.
