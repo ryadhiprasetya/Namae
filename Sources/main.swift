@@ -1268,7 +1268,7 @@ final class Controller: NSObject, BarDelegate {
     // MARK: Check for Updates
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.2"
     }
 
     /// Manual only: asks GitHub for the latest release, never polls in the background.

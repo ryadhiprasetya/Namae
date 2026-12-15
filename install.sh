@@ -18,7 +18,7 @@ esac
 LABEL="local.namae"                # login item (LaunchAgent) name
 BUNDLE_ID="local.namae.helper"     # changing this makes macOS treat Namae as a new app
 OLD_LABEL="local.pathbar"         # remove the previous app's login item on migration
-VERSION="1.2.1"
+VERSION="1.2.2"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="$HOME/Applications/Namae.app"
 BIN="$APP/Contents/MacOS/Namae"
